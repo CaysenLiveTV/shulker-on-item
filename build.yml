@@ -1,0 +1,265 @@
+name: Build mod
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+      - name: Create the mod files
+        run: |
+          mkdir -p mod/src/main/resources/assets/shulkerviewer/lang mod/src/main/java/com/example/shulkerviewer
+          cat > mod/settings.gradle <<'ENDFILE'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'ShulkerViewer'
+          ENDFILE
+          cat > mod/build.gradle <<'ENDFILE'
+          plugins {
+              id 'fabric-loom' version '1.14.1'
+              id 'maven-publish'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+              maven { url = 'https://maven.fabricmc.net/' }
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          processResources {
+              inputs.property 'version', project.version
+              filesMatching('fabric.mod.json') {
+                  expand 'version': project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 21
+              options.encoding = 'UTF-8'
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          ENDFILE
+          cat > mod/gradle.properties <<'ENDFILE'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.11
+          yarn_mappings=1.21.11+build.3
+          loader_version=0.18.1
+          fabric_api_version=0.141.7+1.21.11
+          mod_version=1.0.0
+          maven_group=com.example
+          archives_base_name=shulkerviewer
+          ENDFILE
+          cat > mod/src/main/resources/fabric.mod.json <<'ENDFILE'
+          {
+            "schemaVersion": 1,
+            "id": "shulkerviewer",
+            "version": "${version}",
+            "name": "Shulker Viewer",
+            "description": "Look at a placed shulker box to preview its contents; the toggle key is configurable in Minecraft Controls.",
+            "authors": ["ShulkerViewer"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.example.shulkerviewer.ShulkerViewerClient"]
+            },
+            "depends": {
+              "fabricloader": ">=0.18.1",
+              "minecraft": "1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          ENDFILE
+          cat > mod/src/main/resources/assets/shulkerviewer/lang/en_us.json <<'ENDFILE'
+          {
+            "key.shulkerviewer.toggle": "Toggle Shulker Viewer"
+          }
+          ENDFILE
+          cat > mod/src/main/java/com/example/shulkerviewer/ShulkerViewerClient.java <<'ENDFILE'
+          package com.example.shulkerviewer;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+          import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+          import net.minecraft.block.entity.BlockEntity;
+          import net.minecraft.block.entity.ShulkerBoxBlockEntity;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.ingame.ShulkerBoxScreen;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.server.world.ServerWorld;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.ActionResult;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.hit.HitResult;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.util.math.GlobalPos;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          public final class ShulkerViewerClient implements ClientModInitializer {
+              private static KeyBinding toggleKey;
+              private static boolean enabled = true;
+              // Last known contents of each box. Only used on the client thread.
+              private static final Map<GlobalPos, List<ItemStack>> contents = new HashMap<>();
+              private static GlobalPos openedBox;
+
+              @Override
+              public void onInitializeClient() {
+                  toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "key.shulkerviewer.toggle",
+                          InputUtil.Type.KEYSYM,
+                          GLFW.GLFW_KEY_M,
+                          KeyBinding.Category.MISC
+                  ));
+
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      while (toggleKey.wasPressed()) {
+                          enabled = !enabled;
+                      }
+                      rememberOpenBox(client);
+                      readSinglePlayerBox(client);
+                  });
+
+                  // Note which box is being opened.
+                  UseBlockCallback.EVENT.register((player, world, hand, hitResult) -> {
+                      if (world.isClient() && world.getBlockEntity(hitResult.getBlockPos()) instanceof ShulkerBoxBlockEntity) {
+                          openedBox = GlobalPos.create(world.getRegistryKey(), hitResult.getBlockPos().toImmutable());
+                      }
+                      return ActionResult.PASS;
+                  });
+
+                  ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+                      contents.clear();
+                      openedBox = null;
+                  });
+
+                  HudRenderCallback.EVENT.register((drawContext, tickCounter) -> renderPreview(drawContext));
+              }
+
+              // Multiplayer: save the items while the box's screen is open.
+              private static void rememberOpenBox(MinecraftClient client) {
+                  if (openedBox == null || client.player == null || !(client.currentScreen instanceof ShulkerBoxScreen)) return;
+
+                  List<ItemStack> items = new ArrayList<>();
+                  for (int slot = 0; slot < 27; slot++) {
+                      items.add(client.player.currentScreenHandler.getSlot(slot).getStack().copy());
+                  }
+                  contents.put(openedBox, items);
+              }
+
+              // Single-player: ask the built-in server, so the box never has to be opened.
+              private static void readSinglePlayerBox(MinecraftClient client) {
+                  MinecraftServer server = client.getServer();
+                  if (!enabled || server == null || client.world == null) return;
+                  if (!(client.crosshairTarget instanceof BlockHitResult hit) || hit.getType() != HitResult.Type.BLOCK) return;
+
+                  BlockPos pos = hit.getBlockPos().toImmutable();
+                  if (!(client.world.getBlockEntity(pos) instanceof ShulkerBoxBlockEntity)) return;
+                  GlobalPos key = GlobalPos.create(client.world.getRegistryKey(), pos);
+
+                  server.execute(() -> {
+                      ServerWorld world = server.getWorld(key.dimension());
+                      if (world == null || !(world.getBlockEntity(pos) instanceof ShulkerBoxBlockEntity box)) return;
+                      // Reading an unopened loot box would generate its loot.
+                      if (box.getLootTable() != null) return;
+
+                      List<ItemStack> items = new ArrayList<>();
+                      for (int slot = 0; slot < box.size(); slot++) {
+                          items.add(box.getStack(slot).copy());
+                      }
+                      client.execute(() -> contents.put(key, items));
+                  });
+              }
+
+              private static void renderPreview(DrawContext context) {
+                  MinecraftClient client = MinecraftClient.getInstance();
+                  if (!enabled || client.player == null || client.world == null) return;
+
+                  HitResult hit = client.crosshairTarget;
+                  if (!(hit instanceof BlockHitResult blockHit) || hit.getType() != HitResult.Type.BLOCK) return;
+
+                  BlockEntity blockEntity = client.world.getBlockEntity(blockHit.getBlockPos());
+                  if (!(blockEntity instanceof ShulkerBoxBlockEntity)) return;
+
+                  List<ItemStack> items = contents.get(GlobalPos.create(client.world.getRegistryKey(), blockHit.getBlockPos()));
+
+                  int columns = 9;
+                  int rows = 3;
+                  int panelWidth = 9 * 20 + 16;
+                  int panelHeight = 3 * 20 + 42;
+                  int x = (context.getScaledWindowWidth() - panelWidth) / 2;
+                  int y = context.getScaledWindowHeight() / 2 + 24;
+
+                  context.fill(x, y, x + panelWidth, y + panelHeight, 0xE0101018);
+                  context.fill(x, y, x + panelWidth, y + 1, 0xFFB68CFF);
+                  context.drawText(client.textRenderer, Text.literal("Shulker Box"), x + 8, y + 7, 0xFFFFFFFF, false);
+                  context.drawText(client.textRenderer, Text.literal(toggleKey.getBoundKeyLocalizedText().getString() + ": " + (enabled ? "on" : "off")), x + panelWidth - 42, y + 7, 0xFFBDBDBD, false);
+
+                  for (int slot = 0; slot < columns * rows; slot++) {
+                      int slotX = x + 8 + (slot % columns) * 20;
+                      int slotY = y + 24 + (slot / columns) * 20;
+                      context.fill(slotX, slotY, slotX + 18, slotY + 18, 0xFF37323F);
+                      context.fill(slotX + 1, slotY + 1, slotX + 17, slotY + 17, 0xFF17141D);
+
+                      ItemStack stack = items == null ? ItemStack.EMPTY : items.get(slot);
+                      if (!stack.isEmpty()) {
+                          context.drawItem(stack, slotX + 1, slotY + 1);
+                          context.drawStackOverlay(client.textRenderer, stack, slotX + 1, slotY + 1);
+                      }
+                  }
+
+                  context.drawText(client.textRenderer,
+                          Text.literal(items == null ? "Open once to see items" : "Last seen contents"),
+                          x + 8, y + panelHeight - 12, 0xFFBDBDBD, false);
+              }
+          }
+          ENDFILE
+      - name: Build
+        run: gradle build
+        working-directory: mod
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shulkerviewer
+          path: mod/build/libs/*.jar
