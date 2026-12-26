@@ -109,12 +109,19 @@ jobs:
           cat > mod/src/main/java/com/example/shulkerviewer/ShulkerViewerClient.java <<'ENDFILE'
           package com.example.shulkerviewer;
 
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import com.mojang.serialization.DynamicOps;
+          import com.mojang.serialization.JsonOps;
           import net.fabricmc.api.ClientModInitializer;
           import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
           import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
           import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
           import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
           import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+          import net.fabricmc.loader.api.FabricLoader;
           import net.minecraft.block.entity.BlockEntity;
           import net.minecraft.block.entity.ShulkerBoxBlockEntity;
           import net.minecraft.client.MinecraftClient;
@@ -123,16 +130,23 @@ jobs:
           import net.minecraft.client.option.KeyBinding;
           import net.minecraft.client.util.InputUtil;
           import net.minecraft.item.ItemStack;
+          import net.minecraft.registry.RegistryKey;
+          import net.minecraft.registry.RegistryKeys;
+          import net.minecraft.registry.RegistryWrapper;
           import net.minecraft.server.MinecraftServer;
           import net.minecraft.server.world.ServerWorld;
           import net.minecraft.text.Text;
           import net.minecraft.util.ActionResult;
+          import net.minecraft.util.Identifier;
           import net.minecraft.util.hit.BlockHitResult;
           import net.minecraft.util.hit.HitResult;
           import net.minecraft.util.math.BlockPos;
           import net.minecraft.util.math.GlobalPos;
           import org.lwjgl.glfw.GLFW;
 
+          import java.io.IOException;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
           import java.util.ArrayList;
           import java.util.HashMap;
           import java.util.List;
@@ -144,6 +158,10 @@ jobs:
               // Last known contents of each box. Only used on the client thread.
               private static final Map<GlobalPos, List<ItemStack>> contents = new HashMap<>();
               private static GlobalPos openedBox;
+              // Where this server's boxes are saved. Null in single-player.
+              private static Path saveFile;
+              private static RegistryWrapper.WrapperLookup registries;
+              private static boolean unsaved;
 
               @Override
               public void onInitializeClient() {
@@ -170,7 +188,20 @@ jobs:
                       return ActionResult.PASS;
                   });
 
+                  ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
+                      contents.clear();
+                      saveFile = null;
+                      registries = handler.getRegistryManager();
+                      if (client.getServer() == null && client.getCurrentServerEntry() != null) {
+                          String server = client.getCurrentServerEntry().address.toLowerCase().replaceAll("[^a-z0-9.-]", "_");
+                          saveFile = FabricLoader.getInstance().getConfigDir().resolve("shulkerviewer").resolve(server + ".json");
+                          load();
+                      }
+                  });
+
                   ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+                      save();
+                      saveFile = null;
                       contents.clear();
                       openedBox = null;
                   });
@@ -180,13 +211,59 @@ jobs:
 
               // Multiplayer: save the items while the box's screen is open.
               private static void rememberOpenBox(MinecraftClient client) {
-                  if (openedBox == null || client.player == null || !(client.currentScreen instanceof ShulkerBoxScreen)) return;
+                  if (!(client.currentScreen instanceof ShulkerBoxScreen)) {
+                      // Write to disk once the box has been closed.
+                      if (unsaved) save();
+                      return;
+                  }
+                  if (openedBox == null || client.player == null) return;
 
                   List<ItemStack> items = new ArrayList<>();
                   for (int slot = 0; slot < 27; slot++) {
                       items.add(client.player.currentScreenHandler.getSlot(slot).getStack().copy());
                   }
                   contents.put(openedBox, items);
+                  unsaved = true;
+              }
+
+              private static void save() {
+                  unsaved = false;
+                  if (saveFile == null || contents.isEmpty()) return;
+
+                  DynamicOps<JsonElement> ops = registries.getOps(JsonOps.INSTANCE);
+                  JsonArray boxes = new JsonArray();
+                  contents.forEach((key, items) -> ItemStack.OPTIONAL_CODEC.listOf().encodeStart(ops, items).result().ifPresent(json -> {
+                      JsonObject box = new JsonObject();
+                      box.addProperty("dimension", key.dimension().getValue().toString());
+                      box.addProperty("pos", key.pos().asLong());
+                      box.add("items", json);
+                      boxes.add(box);
+                  }));
+                  try {
+                      Files.createDirectories(saveFile.getParent());
+                      Files.writeString(saveFile, boxes.toString());
+                  } catch (IOException e) {
+                      System.err.println("[Shulker Viewer] Could not save: " + e);
+                  }
+              }
+
+              private static void load() {
+                  if (!Files.exists(saveFile)) return;
+
+                  DynamicOps<JsonElement> ops = registries.getOps(JsonOps.INSTANCE);
+                  try {
+                      for (JsonElement element : JsonParser.parseString(Files.readString(saveFile)).getAsJsonArray()) {
+                          JsonObject box = element.getAsJsonObject();
+                          GlobalPos key = GlobalPos.create(
+                                  RegistryKey.of(RegistryKeys.WORLD, Identifier.of(box.get("dimension").getAsString())),
+                                  BlockPos.fromLong(box.get("pos").getAsLong()));
+                          ItemStack.OPTIONAL_CODEC.listOf().parse(ops, box.get("items")).result().ifPresent(items -> {
+                              if (items.size() == 27) contents.put(key, items);
+                          });
+                      }
+                  } catch (IOException | RuntimeException e) {
+                      System.err.println("[Shulker Viewer] Could not load: " + e);
+                  }
               }
 
               // Single-player: ask the built-in server, so the box never has to be opened.
